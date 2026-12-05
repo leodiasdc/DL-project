@@ -174,6 +174,13 @@ print(f"Chosen CNN learning rate: {best['lr']:.0e}")
 for r in cnn_results:
     print(f"  seed {r['seed']}: val {r['val_acc']:.4f}  test {r['test_acc']:.4f}")
 
+# Save the trained CNNs (best validation epoch, one per seed) so that Q3.2 can use them as image
+# encoder: problem3/problem3_2.py --encoder cnn25 --encoder_weights problem2/results/q2_5_cnn_seed{seed}.pt
+for seed, model in zip(SEEDS, cnn_models):
+    torch.save({k: v.cpu() for k, v in model.state_dict().items()},
+               os.path.join(RESULTS_DIR, f"q2_5_cnn_seed{seed}.pt"))
+print("Saved the CNN weights to", os.path.join(RESULTS_DIR, "q2_5_cnn_seed{0,1,2}.pt"))
+
 
 # ===========================================================================
 # "Compare the test accuracies of the linear baseline, your best MLP, and the
