@@ -40,6 +40,12 @@ from problem3_1 import PAD_ID, Vocab, flatten, tokenize
 from problem3_2 import run
 from train import get_device
 
+# The five experimental settings. Each spec is translated by make_args into the options of
+# problem3_2.run:
+#   encoder="mlp"/"cnn25"  which image encoder
+#   pretrain=True          pretrain the encoder on classification first (MLP case)
+#   weights=True           load the Q2.5 CNN weights (problem2_5.py)
+#   freeze=True            keep the encoder fixed while the GRU is trained
 CONFIGS = {
     "mlp_joint":    dict(encoder="mlp"),
     "cnn_joint":    dict(encoder="cnn25"),
@@ -65,27 +71,30 @@ def linear_probe(encoder, image_loaders_, device, steps=300):
     """Classification accuracy of the encoder: train a linear classifier on its (fixed)
     features, on the training split; keep the step with the best validation accuracy and
     return (test accuracy, validation accuracy)."""
+    # features of the three splits (train, validation, test), computed once with the encoder fixed
     (tr_x, tr_y), (va_x, va_y), (te_x, te_y) = [extract(encoder, l, device) for l in image_loaders_]
+    # standardize each feature with TRAINING statistics only (applied to all three splits)
     mu, sd = tr_x.mean(0), tr_x.std(0).clamp(min=1e-6)
     tr_x, va_x, te_x = [(x - mu) / sd for x in (tr_x, va_x, te_x)]
-    torch.manual_seed(0)
+    torch.manual_seed(0)                       # same probe initialization for every encoder
     linear = nn.Linear(tr_x.size(1), len(CLASSES))
     optimizer = torch.optim.Adam(linear.parameters(), lr=1e-2, weight_decay=1e-4)
     best_val, best_test = -1.0, 0.0
-    for step in range(steps):
+    for step in range(steps):                  # full-batch training of the linear classifier
         optimizer.zero_grad()
         F.cross_entropy(linear(tr_x), tr_y).backward()
         optimizer.step()
-        if (step + 1) % 10 == 0:
+        if (step + 1) % 10 == 0:               # every 10 steps: model selection on validation
             with torch.no_grad():
                 val = accuracy(linear(va_x).argmax(-1), va_y)
-                if val > best_val:
+                if val > best_val:             # test accuracy is recorded only at the best val step
                     best_val, best_test = val, accuracy(linear(te_x).argmax(-1), te_y)
     return best_test, best_val
 
 
 # ----------------------------------------------------------------------------- one run
 def make_args(spec, a):
+    """Build the Namespace that problem3_2.run expects, from a config spec and the CLI options."""
     return Namespace(
         encoder=spec["encoder"], epochs=a.epochs, batch_size=a.batch_size, lr=a.lr,
         enc_dim=a.enc_dim, emb_dim=a.emb_dim, hid_dim=a.hid_dim, dropout=a.dropout,
@@ -97,17 +106,19 @@ def make_args(spec, a):
 def evaluate_run(r, data, loaders, device):
     """Turn the result of problem3_2.run into the numbers of this analysis."""
     model = r["model"]
+    # classification accuracy of the (final) encoder, via the linear probe
     probe_test, probe_val = linear_probe(model.encoder, loaders["image"], device)
     out = {
         "params_total": sum(p.numel() for p in model.parameters()),
         "params_trainable": r["params"],
         "val_bleu4": r["validation_bleu4"], "test_bleu4": r["test_bleu4"],
         "val_loss": r["validation_loss"], "test_loss": r["test_loss"],
-        "test_ppl": torch.tensor(r["test_loss"]).exp().item(),
+        "test_ppl": torch.tensor(r["test_loss"]).exp().item(),   # perplexity = exp(loss)
         "probe_test_acc": probe_test, "probe_val_acc": probe_val,
         "curves": r["curves"],
         "examples": r["test_captions"][:12],
     }
+    # Caption-level metrics computed from the generated captions of each split
     for split, key in (("validation", "val"), ("test", "test")):
         hyps = [g.split() for g in r[f"{split}_captions"]]
         out[f"{key}_class_mention"] = class_mention_accuracy(hyps, data[split]["labels"])
@@ -120,22 +131,26 @@ def reference_class_mention(data, split="test"):
     """Class mention accuracy of the human reference captions (all 5 per image): a ceiling."""
     caps = data[split]["captions"]
     refs = [tokenize(c) for image_caps in caps for c in image_caps]
+    # each image label is repeated once per caption (5x) so labels align with the flat caption list
     labels = data[split]["labels"].repeat_interleave(len(caps[0]))
     return class_mention_accuracy(refs, labels)
 
 
 # ----------------------------------------------------------------------------- report
 def mean_std(values):
+    """Mean and sample standard deviation over seeds (std is 0 with a single seed)."""
     t = torch.tensor(values, dtype=torch.float)
     return t.mean().item(), (t.std().item() if len(values) > 1 else 0.0)
 
 
 def fmt(runs, key, digits=2):
+    """Format metric `key` over the runs as 'mean ± std'."""
     m, s = mean_std([r[key] for r in runs])
     return f"{m:.{digits}f} ± {s:.{digits}f}"
 
 
 def print_table(results):
+    """Print the comparison table (one row per config, mean ± std over seeds)."""
     cols = [("config", None), ("params", None), ("trainable", None),
             ("val BLEU-4", "val_bleu4"), ("test BLEU-4", "test_bleu4"), ("test ppl", "test_ppl"),
             ("class mention", "test_class_mention"), ("probe acc", "probe_test_acc"),
@@ -162,6 +177,7 @@ def plot_relations(results, path):
     """Encoder classification accuracy (linear probe) vs. BLEU-4 and vs. class mention accuracy."""
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(1, 3, figsize=(13, 3.6))
+    # three scatter plots: (x key, y key, x label, y label)
     pairs = [("probe_test_acc", "test_bleu4", "encoder accuracy (linear probe)", "test BLEU-4"),
              ("probe_test_acc", "test_class_mention", "encoder accuracy (linear probe)",
               "class mention accuracy"),
@@ -172,7 +188,7 @@ def plot_relations(results, path):
                 continue
             runs = results[name]["runs"]
             (mx, sx), (my, sy) = mean_std([r[kx] for r in runs]), mean_std([r[ky] for r in runs])
-            ax.errorbar(mx, my, xerr=sx, yerr=sy, fmt="o", capsize=3)
+            ax.errorbar(mx, my, xerr=sx, yerr=sy, fmt="o", capsize=3)   # one point per config, error bars = std
             ax.annotate(name, (mx, my), textcoords="offset points", xytext=(4, 4), fontsize=7)
         ax.set_xlabel(lx)
         ax.set_ylabel(ly)
@@ -215,6 +231,7 @@ if __name__ == "__main__":
     device = get_device()
     print("device:", device, flush=True)
     data = load_coco_dominant10()
+    # normalization statistics and vocabulary from the training split only
     mean, std = channel_stats(data["train"]["images"])
     vocab = Vocab(flatten(data["train"]["captions"]), min_freq=a.min_freq)
     loaders = {
@@ -222,6 +239,7 @@ if __name__ == "__main__":
         "image": image_loaders(data, a.batch_size, mean=mean, std=std),
     }
 
+    # Keep results of configs already computed in a previous run (--configs re-runs only some)
     results = json.loads(json_path.read_text()) if json_path.exists() else {}
     results["reference_class_mention"] = {s: reference_class_mention(data, s)
                                           for s in ("validation", "test")}
@@ -232,15 +250,15 @@ if __name__ == "__main__":
         print(f"\n===== {name}: {spec} =====", flush=True)
         runs = []
         for seed in a.seeds:
-            r = run(seed, make_args(spec, a), data, vocab, loaders, device)
-            m = evaluate_run(r, data, loaders, device)
+            r = run(seed, make_args(spec, a), data, vocab, loaders, device)   # train + evaluate (Q3.2)
+            m = evaluate_run(r, data, loaders, device)                        # extra analysis metrics
             m["seed"] = seed
             print(f"[{name} seed {seed}] val BLEU-4 {m['val_bleu4']:.2f} | test BLEU-4 "
                   f"{m['test_bleu4']:.2f} | class mention {m['test_class_mention']:.3f} | "
                   f"probe acc {m['probe_test_acc']:.3f} | params {m['params_total']:,} "
                   f"(trainable {m['params_trainable']:,})", flush=True)
             runs.append(m)
-            del r
+            del r                                    # free the model before the next run
             if device.type == "cuda":
                 torch.cuda.empty_cache()
         results[name] = {"spec": spec, "runs": runs}
